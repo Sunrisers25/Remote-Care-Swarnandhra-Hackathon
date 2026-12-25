@@ -1,0 +1,97 @@
+version: '3.8'
+
+services:
+  # 1. RemoteCare REST API & Ingestion Service
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: remotecare-api
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - DATABASE_URL=postgresql://remotecare_user:secret_pg_pass@database:5432/remotecare_db
+      - REDIS_URL=redis://redis:6379
+      - JWT_SECRET=change_in_production_via_secrets_manager
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - remotecare-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # 2. Asynchronous Queue Worker (Retry Engine & EHR Sync)
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: remotecare-worker
+    restart: unless-stopped
+    command: ["node", "dist/server.js"]
+    environment:
+      - NODE_ENV=production
+      - WORKER_MODE=true
+      - DATABASE_URL=postgresql://remotecare_user:secret_pg_pass@database:5432/remotecare_db
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - remotecare-network
+
+  # 3. PostgreSQL Database (Relational Data & Audit Logs)
+  database:
+    image: postgres:16-alpine
+    container_name: remotecare-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=remotecare_db
+      - POSTGRES_USER=remotecare_user
+      - POSTGRES_PASSWORD=secret_pg_pass
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    networks:
+      - remotecare-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U remotecare_user -d remotecare_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 4. Redis (Event Streams, Idempotency Cache & Circuit Breaker State)
+  redis:
+    image: redis:7-alpine
+    container_name: remotecare-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - remotecare-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+networks:
+  remotecare-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:

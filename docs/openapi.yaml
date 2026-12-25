@@ -1,0 +1,252 @@
+openapi: 3.0.3
+info:
+  title: RemoteCare Platform API
+  description: >
+    Enterprise Remote Patient Monitoring (RPM) & Chronic Care Operations Platform API.
+    Provides multi-tenant authentication, patient management, reading ingestion with
+    idempotency and replay attack protection, HL7 FHIR R4 interoperability, AI anomaly review,
+    and resilience engineering endpoints.
+  version: 3.0.0
+  contact:
+    name: RemoteCare Engineering Team
+    email: engineering@remotecare.io
+servers:
+  - url: https://api.remotecare.io/v1
+    description: Production Cloud Gateway
+  - url: http://localhost:3000/v1
+    description: Local Development / Container Cluster
+
+tags:
+  - name: Health & System
+    description: Liveness, readiness, and resilience metrics
+  - name: Authentication
+    description: JWT token issuance, session refresh, and credential lockout
+  - name: Observations
+    description: Health data telemetry ingestion, validation, and deduplication
+  - name: FHIR Interoperability
+    description: HL7 FHIR R4 standard patient and observation resources
+  - name: Clinical Intelligence
+    description: AI anomaly signals and CDS clinician review
+  - name: Consent
+    description: Patient privacy consent state management
+
+paths:
+  /health/live:
+    get:
+      tags: [Health & System]
+      summary: Liveness probe
+      description: Returns 200 OK if service process is active.
+      responses:
+        '200':
+          description: Process healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: "ok" }
+                  timestamp: { type: string, format: date-time }
+
+  /health/ready:
+    get:
+      tags: [Health & System]
+      summary: Readiness probe
+      description: Validates database, Redis, and message queue connections.
+      responses:
+        '200':
+          description: All dependencies ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: "ready" }
+                  database: { type: string, example: "connected" }
+                  redis: { type: string, example: "connected" }
+        '503':
+          description: Dependency unavailable
+
+  /auth/login:
+    post:
+      tags: [Authentication]
+      summary: Secure user authentication
+      description: Authenticates user credentials with SHA-256 salted hashing and rate limiting.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email, example: "dr.sarah@remotecare.io" }
+                password: { type: string, format: password, example: "ClinicianPass!2025" }
+      responses:
+        '200':
+          description: Successful authentication
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accessToken: { type: string }
+                  refreshToken: { type: string }
+                  user:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      role: { type: string, enum: [clinician, patient, caregiver, admin, monitoringStaff] }
+                      organizationId: { type: string }
+                      clinicId: { type: string }
+        '401':
+          description: Invalid credentials
+        '429':
+          description: Account locked due to excessive failed attempts
+
+  /readings:
+    post:
+      tags: [Observations]
+      summary: Ingest patient health reading
+      description: Ingests a physiological telemetry reading with mandatory idempotency key and cryptographic replay protection.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Unique client-generated UUID for deduplication within 24 hours.
+        - in: header
+          name: X-Device-Nonce
+          required: false
+          schema:
+            type: string
+          description: Monotonic device nonce for replay attack prevention.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [patientId, systolic, diastolic, heartRate, observationTimestamp]
+              properties:
+                patientId: { type: string, example: "p_1" }
+                systolic: { type: integer, minimum: 50, maximum: 300, example: 152 }
+                diastolic: { type: integer, minimum: 30, maximum: 200, example: 96 }
+                heartRate: { type: integer, minimum: 30, maximum: 250, example: 88 }
+                glucose: { type: number, nullable: true }
+                oxygenSaturation: { type: integer, minimum: 50, maximum: 100, nullable: true }
+                observationTimestamp: { type: string, format: date-time }
+                deviceId: { type: string, example: "dev_bp_101" }
+      responses:
+        '201':
+          description: Reading successfully recorded
+        '200':
+          description: Duplicate reading suppressed via Idempotency-Key (cached response returned)
+        '400':
+          description: Physiological validation failure or invalid nonce
+        '409':
+          description: Nonce replay detected
+
+  /fhir/R4/Patient/{id}:
+    get:
+      tags: [FHIR Interoperability]
+      summary: Export Patient in HL7 FHIR R4 format
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Valid HL7 FHIR R4 Patient resource
+          content:
+            application/fhir+json:
+              schema:
+                type: object
+                properties:
+                  resourceType: { type: string, example: "Patient" }
+                  id: { type: string }
+                  identifier: { type: array, items: { type: object } }
+                  name: { type: array, items: { type: object } }
+
+  /fhir/R4/Observation:
+    get:
+      tags: [FHIR Interoperability]
+      summary: Search Observations by patient
+      parameters:
+        - in: query
+          name: patient
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HL7 FHIR R4 Bundle containing Observation resources
+          content:
+            application/fhir+json:
+              schema:
+                type: object
+                properties:
+                  resourceType: { type: string, example: "Bundle" }
+                  type: { type: string, example: "searchset" }
+                  entry: { type: array, items: { type: object } }
+
+  /ai/anomalies/{patientId}:
+    get:
+      tags: [Clinical Intelligence]
+      summary: Retrieve AI anomaly baseline deviations
+      parameters:
+        - in: path
+          name: patientId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Anomaly detection analysis and explainability
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  patientId: { type: string }
+                  signals:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        metric: { type: string }
+                        value: { type: number }
+                        baselineMean: { type: number }
+                        baselineStdDev: { type: number }
+                        zScore: { type: number }
+                        confidence: { type: number }
+                        explainabilityText: { type: string }
+                        clinicianDecision: { type: string, enum: [pending, validated, rejected, falseAlarm] }
+
+  /consent/{patientId}:
+    get:
+      tags: [Consent]
+      summary: Get patient consent profile
+      parameters:
+        - in: path
+          name: patientId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Active consent directives
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  patientId: { type: string }
+                  rpmMonitoring: { type: string, enum: [granted, revoked, pending] }
+                  telehealthRecording: { type: string, enum: [granted, revoked, pending] }
+                  caregiverAccess: { type: string, enum: [granted, revoked, pending] }
+                  researchDataSharing: { type: string, enum: [granted, revoked, pending] }
+                  lastUpdated: { type: string, format: date-time }
